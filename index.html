@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport"
+        content="width=device-width, initial-scale=1, maximum-scale=1,
+                 user-scalable=no, viewport-fit=cover" />
+  <title>Boo-Boo Spaceship — Tap & Slide</title>
+  <style>
+    html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none}
+    canvas{display:block;width:100vw;height:100vh;image-rendering:pixelated}
+
+    /* HUD (moved down + notch safe) */
+    #hud{
+      position:fixed;
+      left:12px;
+      top: calc(26px + env(safe-area-inset-top));
+      color:#fff;
+      font-family:system-ui,Segoe UI,Roboto,Arial;
+      font-weight:800;
+      text-shadow:0 2px 6px rgba(0,0,0,.6);
+      z-index:5;
+    }
+    #hud .chip{display:inline-block;padding:6px 10px;border-radius:999px;
+               background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.18)}
+
+    /* Overlay (menu & game over) */
+    #overlay{position:fixed;inset:0;display:grid;place-items:center;
+             background:rgba(0,0,0,.65);z-index:10}
+    #card{padding:24px 18px;border-radius:16px;background:#0f1220;
+          border:1px solid rgba(255,255,255,.14);color:#eaffff;
+          font-family:system-ui,Segoe UI,Roboto,Arial;max-width:92vw;text-align:center}
+    #card h1{margin:10px 0 10px;font-size:28px;letter-spacing:.5px}
+    #card .row{display:flex;gap:10px;flex-wrap:wrap;justify-content:center}
+    #card button{appearance:none;border:none;background:linear-gradient(180deg,#33e1ff,#0bb3d6);
+                 color:#01232c;padding:12px 14px;border-radius:12px;font-weight:900}
+
+    /* Start art */
+    .start-art{display:flex;align-items:center;justify-content:center;margin-bottom:8px}
+    .start-art svg{width:110px;height:110px}
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <span class="chip">Score: <span id="score">0</span></span>
+    &nbsp;
+    <span class="chip">High Score: <span id="best">0</span></span>
+  </div>
+
+  <div id="overlay">
+    <div id="card">
+      <div class="start-art">
+        <!-- Centered monster only (eye animated via JS) -->
+        <svg id="startMonster" viewBox="0 0 64 64" aria-hidden="true">
+          <defs>
+            <linearGradient id="monGrad" x1="0" x2="0" y1="0" y2="1">
+              <stop offset="0" stop-color="#9cff57"/>
+              <stop offset="1" stop-color="#2bbd00"/>
+            </linearGradient>
+          </defs>
+          <path d="M8,24 C8,10 56,10 56,24 56,44 40,56 32,56 24,56 8,44 8,24z" fill="url(#monGrad)"/>
+          <rect x="12" y="50" width="10" height="8"/>
+          <rect x="26" y="50" width="10" height="8"/>
+          <rect x="42" y="50" width="10" height="8"/>
+          <circle id="startEyeWhite" cx="32" cy="26" r="10" fill="#fff"/>
+          <circle id="startEyePupil" cx="32" cy="26" r="4" fill="#111"/>
+        </svg>
+      </div>
+      <h1 id="title">BOO-BOO SPACESHIP</h1>
+      <div class="row">
+        <button id="play">▶ Start Game</button>
+      </div>
+    </div>
+  </div>
+
+  <canvas id="game"></canvas>
+
+<script>
+(()=>{
+  // ====== Canvas ======
+  const DPR = Math.max(1, Math.min(3, window.devicePixelRatio||1));
+  const C = document.getElementById('game');
+  const X = C.getContext('2d', { alpha:false });
+  let W=0,H=0;
+  function resize(){ W=(innerWidth*DPR)|0; H=(innerHeight*DPR)|0; C.width=W; C.height=H; }
+  addEventListener('resize', resize); resize();
+
+  // ====== UI ======
+  const overlay = document.getElementById('overlay');
+  const playBtn  = document.getElementById('play');
+  const scoreEl  = document.getElementById('score');
+  const bestEl   = document.getElementById('best');
+  let BEST = 0; try{ BEST = +localStorage.getItem('rs_best')||0; }catch(e){}
+  bestEl.textContent = BEST;
+
+  function showMenu(title='BOO-BOO SPACESHIP', btn='▶ Start Game'){
+    document.getElementById('title').textContent=title;
+    overlay.style.display='grid'; playBtn.textContent=btn;
+  }
+  function hideMenu(){ overlay.style.display='none'; }
+
+  // ====== Game State Machine (loop never stops) ======
+  const STATE = { MENU:0, PLAY:1, DEAD:2 };
+  let state = STATE.MENU;
+
+  // ====== Game State ======
+  const player = { x:0, y:0, r:22*DPR, fireRate:0.09, fireAcc:0, alive:false }; // slightly larger ship
+  let bullets=[], enemies=[], particles=[];
+  let score=0, last=performance.now(), spawn=0, timeAlive=0;
+  let holding=false, activePointer=null;
+
+  function diff(){ return 1 + Math.min(3.5, timeAlive*0.06 + score*0.005); }
+
+  // ====== Audio (offline, WebAudio) ======
+  let AC=null, master=null, unlocked=false;
+  let menuMelTimer=null, menuStep=0;
+  let playMelTimer=null, playStep=0;
+
+  function audioInit(){
+    if(unlocked) return; unlocked=true;
+    try{
+      AC=new (window.AudioContext||window.webkitAudioContext)();
+      master=AC.createGain(); master.gain.value=0.22; // louder master
+      master.connect(AC.destination);
+    }catch(e){}
+  }
+  function beep(f=880, d=0.05, type='square', v=0.22){ // louder default sfx
+    if(!AC) return;
+    const o=AC.createOscillator(), g=AC.createGain();
+    o.type=type; o.frequency.value=f; g.gain.value=v;
+    o.connect(g); g.connect(master); o.start();
+    g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime+d); o.stop(AC.currentTime+d);
+  }
+
+  // Menu melody (light, playful) — louder notes
+  const MENU_NOTES=[659,0,784,0,698,0,784,0,659,0,523,0,587,0,494,0];
+  function startMenuMelody(){
+    if(!AC) return; if(menuMelTimer) return;
+    const beat=200;
+    menuMelTimer=setInterval(()=>{
+      const f=MENU_NOTES[menuStep++ % MENU_NOTES.length];
+      if(f>0){
+        const o=AC.createOscillator(), g=AC.createGain();
+        o.type='square';
+        o.frequency.setValueAtTime(f, AC.currentTime);
+        g.gain.setValueAtTime(0.14, AC.currentTime); // was 0.07
+        g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime+0.16);
+        o.connect(g); g.connect(master); o.start(); o.stop(AC.currentTime+0.18);
+      }
+    }, beat);
+  }
+  function stopMenuMelody(){ if(menuMelTimer){ clearInterval(menuMelTimer); menuMelTimer=null; } }
+
+  // Gameplay melody (different riff) — louder notes
+  const PLAY_NOTES=[523,659,784,659,523,587,698,587,494,587,659,784,880,784,659,587];
+  function startPlayMelody(){
+    if(!AC) return; if(playMelTimer) return;
+    const beat=180;
+    playMelTimer=setInterval(()=>{
+      const f=PLAY_NOTES[playStep++ % PLAY_NOTES.length];
+      if(f>0){
+        const o=AC.createOscillator(), g=AC.createGain();
+        o.type='square';
+        o.frequency.setValueAtTime(f, AC.currentTime);
+        g.gain.setValueAtTime(0.16, AC.currentTime); // was 0.08
+        g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime+0.14);
+        o.connect(g); g.connect(master); o.start(); o.stop(AC.currentTime+0.16);
+      }
+    }, beat);
+  }
+  function stopPlayMelody(){ if(playMelTimer){ clearInterval(playMelTimer); playMelTimer=null; } }
+
+  // ====== Helpers ======
+  const rnd=(a,b)=>Math.random()*(b-a)+a;
+  const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+  function vib(ms){ if(navigator.vibrate) navigator.vibrate(ms); }
+  function hit(a,b){ const dx=a.x-b.x, dy=a.y-b.y; return dx*dx+dy*dy < (a.r+b.r)*(a.r+b.r); }
+  function toCanvasX(clientX){ const ratio=W/innerWidth; return clamp(clientX*ratio, player.r, W-player.r); }
+
+  // ====== Rendering ======
+  function bg(time){
+    X.fillStyle='#000'; X.fillRect(0,0,W,H);
+    const t=time*0.03;
+    for(let i=0;i<200;i++){
+      const x=(i*97.77)%W, y=((i*57.13 + t*60*DPR)%H);
+      X.fillStyle= i%7? 'rgba(255,255,255,.7)':'rgba(255,255,255,1)';
+      X.fillRect(x,y, i%9?1:2, i%11?1:2);
+    }
+  }
+
+  // Arcade spaceship (scales with r)
+  function drawSpaceship(p){
+    const {x,y,r}=p; X.save(); X.translate(x,y);
+    X.shadowColor='rgba(51,225,255,.7)'; X.shadowBlur=14*DPR;
+    X.beginPath(); X.moveTo(0,-r); X.lineTo(r*0.65,r*0.4); X.lineTo(0,r); X.lineTo(-r*0.65,r*0.4); X.closePath();
+    const grd = X.createLinearGradient(0,-r,0,r); grd.addColorStop(0,'#e6fbff'); grd.addColorStop(1,'#0fd0ff');
+    X.fillStyle=grd; X.fill();
+    X.beginPath(); X.arc(0,-r*0.45,r*0.32,0,6.283); X.fillStyle='rgba(255,255,255,.55)'; X.fill();
+    X.fillStyle='#35f0ff'; X.fillRect(-r*0.95,r*0.15,r*0.35,r*0.42); X.fillRect(r*0.6,r*0.15,r*0.35,r*0.42);
+    X.beginPath(); X.ellipse(0,r*0.93,r*0.3,r*0.2,0,0,6.283); X.fillStyle='rgba(255,160,40,.85)'; X.fill();
+    X.restore();
+  }
+
+  // Monsters
+  const palettes=[["#9cff57","#2bbd00"],["#ffd24d","#ff8a00"],["#7ad1ff","#0077ff"],
+                  ["#ff8ad6","#b400ff"],["#ff9aa2","#ff477e"],["#a3f7ff","#00c2ff"]];
+  function drawMonster(e){
+    const r=e.r, t=performance.now()/200; X.save(); X.translate(e.x,e.y);
+    const pal=palettes[e.c%palettes.length];
+    const grad=X.createLinearGradient(0,-r,0,r); grad.addColorStop(0,pal[0]); grad.addColorStop(1,pal[1]); X.fillStyle=grad;
+    X.beginPath();
+    X.moveTo(-r*0.9,-r*0.2);
+    X.quadraticCurveTo(-r,-r,0,-r);
+    X.quadraticCurveTo(r,-r,r*0.9,-r*0.2);
+    X.quadraticCurveTo(r,r*0.8,0,r*0.9);
+    X.quadraticCurveTo(-r,r*0.8,-r*0.9,-r*0.2);
+    X.closePath(); X.fill();
+    X.fillRect(-r*0.7,r*0.85,r*0.25,r*0.2);
+    X.fillRect(-r*0.25,r*0.85,r*0.25,r*0.2);
+    X.fillRect(r*0.2,r*0.85,r*0.25,r*0.2);
+    X.fillRect(r*0.6,r*0.85,r*0.25,r*0.2);
+    const eyeY=-r*0.25+Math.sin(t+e.seed)*r*0.05;
+    X.fillStyle='#fff'; X.beginPath(); X.arc(0,eyeY,r*0.24,0,6.283); X.fill();
+    X.fillStyle='#111'; X.beginPath(); X.arc(Math.sin(t*1.3+e.seed)*r*0.07,eyeY,r*0.1,0,6.283); X.fill();
+    X.restore();
+  }
+
+  function puff(x,y){
+    for(let i=0;i<16;i++)
+      particles.push({x,y,vx:rnd(-140,140)*DPR,vy:rnd(-140,140)*DPR,life:.45,max:.45});
+  }
+  function drawParticles(dt){
+    for(let i=particles.length-1;i>=0;i--){
+      const p=particles[i]; p.life-=dt; p.x+=p.vx*dt; p.y+=p.vy*dt;
+      if(p.life<=0){particles.splice(i,1); continue;}
+      X.globalAlpha=Math.max(0,p.life/p.max);
+      X.fillStyle='#fff'; X.fillRect(p.x,p.y,2*DPR,2*DPR); X.globalAlpha=1;
+    }
+  }
+
+  // ====== Spawn & Shoot ======
+  function spawnEnemy(){
+    const r=rnd(14*DPR,22*DPR);
+    enemies.push({x:rnd(20*DPR,W-20*DPR), y:-30*DPR, r,
+      vx:rnd(-50,50)*DPR, vy:rnd(70,130)*DPR*diff(), seed:Math.random()*10,
+      zig:(Math.random()<.7), c:Math.floor(Math.random()*16)});
+  }
+  function shoot(){
+    bullets.push({x:player.x, y:player.y-player.r-6*DPR, vy:-560*DPR, r:3*DPR});
+    beep(940,0.05,'square',0.22);
+  }
+
+  // ====== Main Loop (always running) ======
+  function loop(now){
+    const dt=Math.min(0.033,(now-last)/1000); last=now;
+    bg(now/1000);
+
+    if(state===STATE.PLAY){
+      timeAlive += dt;
+      // Slightly more enemies + faster spawn (scaled by difficulty)
+      spawn -= dt; const target = Math.max(0.18, 0.85/diff());
+      if(spawn<=0 && enemies.length < Math.floor(16*diff())){
+        spawn = Math.random()*(target*0.95 - target*0.55) + target*0.55;
+        spawnEnemy();
+      }
+      // autofire
+      if(holding){
+        player.fireAcc += dt;
+        const rate=Math.max(0.055, player.fireRate/diff());
+        while(player.fireAcc >= rate){ shoot(); player.fireAcc -= rate; }
+      }
+      // bullets
+      for(let i=bullets.length-1;i>=0;i--){
+        const b=bullets[i]; b.y += b.vy*dt;
+        if(b.y<-20*DPR){ bullets.splice(i,1); continue; }
+        X.fillStyle='#fff'; X.beginPath(); X.arc(b.x,b.y,b.r,0,6.283); X.fill();
+      }
+      // enemies
+      for(let i=enemies.length-1;i>=0;i--){
+        const e=enemies[i];
+        if(e.zig) e.vx += Math.sin(now/450+e.seed)*50*DPR*dt*diff()*0.3;
+        e.x = clamp(e.x + e.vx*dt, e.r, W-e.r);
+        e.y += e.vy*dt;
+
+        // Despawn if off-screen bottom (NO death just for touching the bottom)
+        if(e.y > H + e.r){ enemies.splice(i,1); continue; }
+
+        drawMonster(e);
+
+        // Collision with player = die
+        if(hit(e,player)){ doGameOver(); break; }
+
+        // Bullet collision
+        for(let j=bullets.length-1;j>=0;j--){
+          const b=bullets[j];
+          if(hit(e,b)){
+            bullets.splice(j,1); enemies.splice(i,1);
+            score+=10; scoreEl.textContent=score; puff(e.x,e.y);
+            beep(660,0.07,'triangle',0.22); vib(15); break;
+          }
+        }
+      }
+      drawSpaceship(player);
+      drawParticles(dt);
+    } else {
+      // MENU or DEAD: keep particles fading so the screen doesn't look static
+      drawParticles(dt);
+    }
+    requestAnimationFrame(loop);
+  }
+
+  // ====== State transitions ======
+  function startGame(){ hideMenu(); stopMenuMelody(); resetGame(); state=STATE.PLAY; startPlayMelody(); }
+  function reset(){ bullets.length=enemies.length=particles.length=0; score=0; scoreEl.textContent='0'; }
+  function resetGame(){
+    reset();
+    player.x=W/2; player.y=(H*0.82)|0; player.alive=true; player.fireAcc=0;
+    spawn=0; timeAlive=0; activePointer=null; holding=false; last=performance.now();
+  }
+  function doGameOver(){
+    if(state!==STATE.PLAY) return;
+    player.alive=false; state=STATE.DEAD;
+    puff(player.x,player.y); beep(120,0.12,'sawtooth',0.22); vib(60);
+    try{ BEST=Math.max(BEST,score); localStorage.setItem('rs_best',BEST);}catch(e){}
+    bestEl.textContent=BEST; showMenu('GAME OVER','↻ Play again');
+    stopPlayMelody(); startMenuMelody();
+  }
+
+  // ====== Input (robust to pointer ID changes) ======
+  function onPointerDown(e){
+    e.preventDefault(); audioInit(); if(AC && AC.state==='suspended'){ AC.resume().catch(()=>{}); }
+    if(state===STATE.MENU) { startMenuMelody(); }
+    activePointer = e.pointerId; holding = true;
+    player.x = toCanvasX(e.clientX);
+    if(state===STATE.PLAY) shoot();
+  }
+  function onPointerMove(e){
+    if(state!==STATE.PLAY) return;
+    if(activePointer===null || e.pointerId===activePointer){
+      e.preventDefault(); player.x = toCanvasX(e.clientX);
+    }
+  }
+  function onPointerUp(e){ e.preventDefault(); holding=false;
+    if(activePointer===null || e.pointerId===activePointer){ activePointer=null; }
+  }
+
+  addEventListener('pointerdown', onPointerDown, {passive:false});
+  addEventListener('pointermove', onPointerMove, {passive:false});
+  addEventListener('pointerup', onPointerUp, {passive:false});
+  addEventListener('pointercancel', ()=>{ holding=false; activePointer=null; });
+
+  // Start button (explicitly starts the game)
+  playBtn.addEventListener('pointerdown', (e)=>{
+    e.preventDefault(); audioInit(); if(AC && AC.state==='suspended'){ AC.resume().catch(()=>{}); }
+    startGame();
+  }, {passive:false});
+  playBtn.addEventListener('click', (e)=>{
+    e.preventDefault(); audioInit(); if(AC && AC.state==='suspended'){ AC.resume().catch(()=>{}); }
+    startGame();
+  }, {passive:false});
+
+  // ====== Boot ======
+  showMenu('BOO-BOO SPACESHIP');
+
+  // Try to autoplay the menu music immediately; if blocked, it’ll start after first touch
+  addEventListener('load', ()=>{
+    audioInit();
+    if(AC){
+      if(AC.state==='running'){ startMenuMelody(); }
+      else { AC.resume().then(startMenuMelody).catch(()=>{}); }
+    }
+  });
+
+  // Start-menu eye animation
+  (function animateStartEye(){
+    const pupil=document.getElementById('startEyePupil');
+    const eye=document.getElementById('startEyeWhite');
+    function tick(t){
+      if(pupil && eye){
+        const cx=32 + Math.sin(t/700)*3;
+        const cy=26 + Math.cos(t/900)*1.5;
+        pupil.setAttribute('cx', cx.toFixed(2));
+        pupil.setAttribute('cy', cy.toFixed(2));
+      }
+      requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  })();
+
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
